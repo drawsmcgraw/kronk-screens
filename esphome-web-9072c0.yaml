@@ -68,6 +68,8 @@ ota:
 
 wifi:
   ap: {}
+  ssid: hippiehouse
+  password: internetplease
 
 captive_portal:
 
