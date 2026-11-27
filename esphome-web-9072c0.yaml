@@ -335,7 +335,7 @@ lvgl:
                   bg_color: 0x333333
                   bg_opa: COVER
                   indicator:
-                    bg_color: 0x1DB954
+                    bg_color: 0x8C8C8C
                     radius: 3
               - label:
                   id: lbl_elapsed
