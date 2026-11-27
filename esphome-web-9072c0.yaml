@@ -35,9 +35,24 @@ esphome:
   friendly_name: ${friendly_name}
   area: Kitchen
   on_boot:
-    priority: -100
-    then:
-      - script.execute: refresh
+    - priority: 600
+      then:
+        # AXP2101: turn on the fuel gauge (reg 0x18 bit 3), battery detection
+        # (0x68 bit 0) and battery-voltage ADC (0x30 bit 0). Read-modify-write
+        # so no other power settings change.
+        - lambda: |-
+            auto set_bit = [](uint8_t reg, uint8_t mask) {
+              uint8_t v;
+              if (id(pmu_bus)->write_readv(0x34, &reg, 1, &v, 1) != i2c::ERROR_OK) return;
+              uint8_t buf[2] = {reg, (uint8_t) (v | mask)};
+              id(pmu_bus)->write(0x34, buf, 2);
+            };
+            set_bit(0x18, 0x08);
+            set_bit(0x68, 0x01);
+            set_bit(0x30, 0x01);
+    - priority: -100
+      then:
+        - script.execute: refresh
 
 esp32:
   variant: esp32s3
@@ -76,6 +91,13 @@ improv_serial:
 http_request:
   verify_ssl: false
   timeout: 10s
+
+# Shared onboard I2C bus: AXP2101 power chip (0x34), touch, RTC, IMU, codec.
+i2c:
+  id: pmu_bus
+  sda: GPIO15
+  scl: GPIO14
+  frequency: 400kHz
 
 # ---------------------------------------------------------------- display
 
@@ -133,6 +155,66 @@ globals:
   - id: art_ready
     type: bool
     initial_value: "false"
+  # Timeline. HA reports media_position only now and then (on play, pause,
+  # seek), stamped with media_position_updated_at. The device extrapolates:
+  # elapsed = position + (now - updated_at) while playing.
+  - id: pos_epoch          # media_position_updated_at as Unix seconds (0 = unknown)
+    type: double
+    initial_value: "0"
+  - id: pos_millis         # millis() when the last position/timestamp arrived (fallback clock)
+    type: uint32_t
+    initial_value: "0"
+  - id: elapsed_s          # computed each second by the interval below
+    type: float
+    initial_value: "0"
+
+# Clock synced from HA, used to extrapolate the play position.
+time:
+  - platform: homeassistant
+    id: ha_time
+
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const std::string &s = id(ma_state).state;
+              return (s == "playing" || s == "paused" || s == "buffering")
+                     && !isnan(id(ma_duration).state) && id(ma_duration).state > 0;
+          then:
+            - lambda: |-
+                float dur = id(ma_duration).state;
+                float pos = isnan(id(ma_position).state) ? 0 : id(ma_position).state;
+                if (id(ma_state).state == "playing") {
+                  auto now = id(ha_time).now();
+                  if (now.is_valid() && id(pos_epoch) > 0)
+                    pos += (float) ((double) now.timestamp - id(pos_epoch));
+                  else
+                    pos += (millis() - id(pos_millis)) / 1000.0f;
+                }
+                if (pos < 0) pos = 0;
+                if (pos > dur) pos = dur;
+                id(elapsed_s) = pos;
+            - lvgl.bar.update:
+                id: bar_progress
+                value: !lambda return (int) (id(elapsed_s) * 1000.0f / id(ma_duration).state);
+            - lvgl.label.update:
+                id: lbl_elapsed
+                text: !lambda |-
+                  int t = (int) id(elapsed_s);
+                  char b[12];
+                  if (t >= 3600) snprintf(b, sizeof b, "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
+                  else snprintf(b, sizeof b, "%d:%02d", t / 60, t % 60);
+                  return std::string(b);
+            - lvgl.label.update:
+                id: lbl_duration
+                text: !lambda |-
+                  int t = (int) id(ma_duration).state;
+                  char b[12];
+                  if (t >= 3600) snprintf(b, sizeof b, "%d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60);
+                  else snprintf(b, sizeof b, "%d:%02d", t / 60, t % 60);
+                  return std::string(b);
 
 image:
   - platform: online_image
@@ -174,11 +256,22 @@ lvgl:
             id: lbl_status
             x: 24
             y: 60
-            width: 432
+            width: 320
             text: "WAITING FOR HOME ASSISTANT"
             text_font: font_status
             text_color: 0x1DB954
             long_mode: dot
+        # Battery, top-right: LVGL symbol + percent; bolt when charging.
+        # Hidden when no battery is connected.
+        - label:
+            id: lbl_battery
+            align: TOP_RIGHT
+            x: -24
+            y: 58
+            text: ""
+            text_font: montserrat_20
+            text_color: 0x8C8C8C
+            hidden: true
         - image:
             id: img_art
             x: 24
@@ -215,8 +308,122 @@ lvgl:
             text_font: font_album
             text_color: 0x8C8C8C
             long_mode: dot
+        # Timeline: progress bar with elapsed (left) and length (right) below.
+        # Hidden for streams with no duration (e.g. radio).
+        - obj:
+            id: timeline
+            x: 24
+            y: 396
+            width: 432
+            height: 48
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - bar:
+                  id: bar_progress
+                  x: 0
+                  y: 4
+                  width: 432
+                  height: 6
+                  min_value: 0
+                  max_value: 1000
+                  value: 0
+                  radius: 3
+                  bg_color: 0x333333
+                  bg_opa: COVER
+                  indicator:
+                    bg_color: 0x1DB954
+                    radius: 3
+              - label:
+                  id: lbl_elapsed
+                  x: 0
+                  y: 18
+                  text: "0:00"
+                  text_font: font_status
+                  text_color: 0x8C8C8C
+              - label:
+                  id: lbl_duration
+                  align: TOP_RIGHT
+                  y: 18
+                  text: "0:00"
+                  text_font: font_status
+                  text_color: 0x8C8C8C
+
+# ---------------------------------------------------------- battery
+
+binary_sensor:
+  # AXP2101 status 1 (reg 0x00) bit 3: battery present.
+  - platform: template
+    id: battery_present
+    internal: true
+    lambda: |-
+      uint8_t reg = 0x00, v;
+      if (id(pmu_bus)->write_readv(0x34, &reg, 1, &v, 1) != i2c::ERROR_OK) return {};
+      return (v & 0x08) != 0;
+    on_state:
+      - script.execute: draw_battery
+  # AXP2101 status 2 (reg 0x01) bits 6:5 == 01: charging.
+  - platform: template
+    id: battery_charging
+    name: Battery charging
+    device_class: battery_charging
+    lambda: |-
+      uint8_t reg = 0x01, v;
+      if (id(pmu_bus)->write_readv(0x34, &reg, 1, &v, 1) != i2c::ERROR_OK) return {};
+      return ((v >> 5) & 0x03) == 0x01;
+    on_state:
+      - script.execute: draw_battery
 
 # ---------------------------------------------------------- HA state in
+
+sensor:
+  # AXP2101 fuel gauge, reg 0xA4: battery percent 0-100.
+  - platform: template
+    id: battery_level
+    name: Battery
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      uint8_t reg = 0xA4, v;
+      if (id(pmu_bus)->write_readv(0x34, &reg, 1, &v, 1) != i2c::ERROR_OK || v > 100) return NAN;
+      return v;
+    on_value:
+      - script.execute: draw_battery
+  # Battery voltage, regs 0x34-0x35 (14-bit, mV).
+  - platform: template
+    id: battery_voltage
+    name: Battery voltage
+    unit_of_measurement: V
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      uint8_t reg = 0x34, b[2];
+      if (id(pmu_bus)->write_readv(0x34, &reg, 1, b, 2) != i2c::ERROR_OK) return NAN;
+      return (((b[0] & 0x3F) << 8) | b[1]) / 1000.0f;
+
+  - platform: homeassistant
+    id: ma_duration
+    entity_id: ${player}
+    attribute: media_duration
+    internal: true
+    on_value:
+      - script.execute: refresh
+  - platform: homeassistant
+    id: ma_position
+    entity_id: ${player}
+    attribute: media_position
+    internal: true
+    on_value:
+      - lambda: id(pos_millis) = millis();
 
 text_sensor:
   - platform: homeassistant
@@ -247,6 +454,40 @@ text_sensor:
     on_value:
       - script.execute: refresh
   - platform: homeassistant
+    id: ma_position_updated
+    entity_id: ${player}
+    attribute: media_position_updated_at
+    internal: true
+    on_value:
+      - lambda: |-
+          // HA sends str(datetime): "2026-11-27 17:44:39.123456+00:00"
+          // (separator may also be 'T'). Convert to Unix seconds.
+          int Y, M, D, h, m; float s; char sep;
+          id(pos_millis) = millis();
+          if (sscanf(x.c_str(), "%d-%d-%d%c%d:%d:%f", &Y, &M, &D, &sep, &h, &m, &s) != 7) {
+            id(pos_epoch) = 0;
+            return;
+          }
+          // days since 1970-01-01 (Howard Hinnant's days_from_civil)
+          int y = Y - (M <= 2);
+          int era = (y >= 0 ? y : y - 399) / 400;
+          unsigned yoe = (unsigned) (y - era * 400);
+          unsigned doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+          unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+          long days = era * 146097L + (long) doe - 719468L;
+          double ep = days * 86400.0 + h * 3600 + m * 60 + s;
+          // UTC offset, e.g. "+00:00" or "-05:00", after the time part
+          if (x.size() > 19) {
+            const char *p = strpbrk(x.c_str() + 19, "+-");
+            if (p) {
+              int oh = 0, om = 0;
+              sscanf(p + 1, "%d:%d", &oh, &om);
+              ep -= (*p == '-' ? -1 : 1) * (oh * 3600 + om * 60);
+            }
+          }
+          id(pos_epoch) = ep;
+
+  - platform: homeassistant
     id: ma_picture
     entity_id: ${player}
     attribute: entity_picture
@@ -271,6 +512,32 @@ text_sensor:
 # ---------------------------------------------------------- render
 
 script:
+  - id: draw_battery
+    then:
+      - if:
+          condition:
+            lambda: return id(battery_present).state && !isnan(id(battery_level).state);
+          then:
+            - lvgl.label.update:
+                id: lbl_battery
+                text: !lambda |-
+                  int pct = (int) id(battery_level).state;
+                  const char *icon = pct >= 90 ? LV_SYMBOL_BATTERY_FULL
+                                   : pct >= 65 ? LV_SYMBOL_BATTERY_3
+                                   : pct >= 40 ? LV_SYMBOL_BATTERY_2
+                                   : pct >= 15 ? LV_SYMBOL_BATTERY_1
+                                               : LV_SYMBOL_BATTERY_EMPTY;
+                  char b[32];
+                  snprintf(b, sizeof b, "%s%s %d%%",
+                           id(battery_charging).state ? LV_SYMBOL_CHARGE " " : "", icon, pct);
+                  return std::string(b);
+                text_color: !lambda |-
+                  return id(battery_level).state < 15 && !id(battery_charging).state
+                         ? lv_color_hex(0xE5484D) : lv_color_hex(0x8C8C8C);
+            - lvgl.widget.show: lbl_battery
+          else:
+            - lvgl.widget.hide: lbl_battery
+
   - id: refresh
     mode: restart
     then:
@@ -291,7 +558,7 @@ script:
             - lvgl.label.update:
                 id: lbl_album
                 text: ""
-            - lvgl.widget.hide: img_art
+            - lvgl.widget.hide: [img_art, timeline]
             - light.turn_on: panel
           else:
             - if:
@@ -321,6 +588,13 @@ script:
                         - lvgl.widget.show: img_art
                       else:
                         - lvgl.widget.hide: img_art
+                  - if:
+                      condition:
+                        lambda: return !isnan(id(ma_duration).state) && id(ma_duration).state > 0;
+                      then:
+                        - lvgl.widget.show: timeline
+                      else:
+                        - lvgl.widget.hide: timeline
                   - light.turn_on: panel
                 else:
                   - lvgl.label.update:
@@ -335,5 +609,5 @@ script:
                   - lvgl.label.update:
                       id: lbl_album
                       text: ""
-                  - lvgl.widget.hide: img_art
+                  - lvgl.widget.hide: [img_art, timeline]
                   - light.turn_off: panel
