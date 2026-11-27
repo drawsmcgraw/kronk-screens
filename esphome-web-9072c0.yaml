@@ -259,7 +259,7 @@ lvgl:
             width: 320
             text: "WAITING FOR HOME ASSISTANT"
             text_font: font_status
-            text_color: 0x1DB954
+            text_color: 0x8C8C8C
             long_mode: dot
         # Battery, top-right: LVGL symbol + percent; bolt when charging.
         # Hidden when no battery is connected.
