@@ -7,30 +7,28 @@
 # ESPHome mipi_spi preset WAVESHARE-ESP32-S3-TOUCH-AMOLED-2.16 (2026.11.1).
 #
 # Shows the Music Assistant player on the kitchen Voice PE
-# (media_player.home_assistant_voice_0ac919_pe_01): title, artist, album and
-# whether it is playing or paused. When the player is idle, off or
-# unavailable the panel goes dark (AMOLED: a static screen burns in).
+# (media_player.home_assistant_voice_0ac919_pe_01): album art on the left;
+# status, title, artist and album on the right. When the player is idle, off
+# or unavailable the panel goes dark (AMOLED: a static screen burns in).
+#
+# Album art: HA exposes the player's art as the entity_picture attribute, a
+# path on HA's media_player_proxy (with a rotating token). The device prepends
+# ${ha_url} and downloads it with online_image, resized to 200x200 in PSRAM.
 #
 # Name and API key match the device HA already has (config entry
-# "ESPHome Web 9072c0", host 192.168.1.89), so HA keeps it without a re-pair.
-# The key is in secrets.yaml (gitignored), copied from that HA entry.
-#
-# Wi-Fi: no networks here on purpose. With none configured ESPHome uses the
-# credentials saved by ESPHome Web / improv at adoption. If those are absent
-# the device opens an AP named after the device (captive portal) and listens
-# for improv on USB, so it is recoverable without a reflash over serial.
+# "ESPHome Web 9072c0"), so HA keeps it without a re-pair.
 #
 # Known limit: HA sends nothing when an attribute is absent
 # (esphome/manager.py _send_home_assistant_state), so a track with no album
-# keeps showing the previous album until one arrives.
-#
-# Build: esphome run waveshare-esp32-kronk-ui.yaml (OTA to 192.168.1.89).
-# Fonts are fetched from Google Fonts at compile time, not by the device.
+# or no art keeps showing the previous one until a new value arrives.
 
 substitutions:
   name: waveshare-esp32-kronk-ui
   friendly_name: waveshare-s3-kronk-ui
   player: media_player.home_assistant_voice_0ac919_pe_01
+  # If art never loads, the device may not resolve .local names;
+  # use the IP instead: http://192.168.1.179:8123
+  ha_url: http://kronk.local:8123
 
 esphome:
   name: ${name}
@@ -75,6 +73,10 @@ captive_portal:
 
 improv_serial:
 
+http_request:
+  verify_ssl: false
+  timeout: 10s
+
 # ---------------------------------------------------------------- display
 
 spi:
@@ -102,27 +104,63 @@ light:
     restore_mode: ALWAYS_ON
     default_transition_length: 0s
 
+# Text column is 212 px wide (vs 432 before), so fonts are smaller.
 font:
   - file: "gfonts://Roboto@700"
     id: font_title
-    size: 44
-    bpp: 4
-    glyphsets: [GF_Latin_Core]
-  - file: "gfonts://Roboto@400"
-    id: font_artist
     size: 32
     bpp: 4
     glyphsets: [GF_Latin_Core]
   - file: "gfonts://Roboto@400"
-    id: font_album
+    id: font_artist
     size: 26
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+  - file: "gfonts://Roboto@400"
+    id: font_album
+    size: 22
     bpp: 4
     glyphsets: [GF_Latin_Core]
   - file: "gfonts://Roboto@500"
     id: font_status
-    size: 22
+    size: 20
     bpp: 4
     glyphsets: [GF_Latin_Core]
+
+# ---------------------------------------------------------------- album art
+
+globals:
+  - id: art_ready
+    type: bool
+    initial_value: "false"
+
+image:
+  - platform: online_image
+    id: album_art
+    url: ${ha_url}/
+    format: JPEG
+    type: RGB565
+    resize: 200x200
+    update_interval: never
+    on_download_finished:
+      - lambda: id(art_ready) = true;
+      - lvgl.image.update:
+          id: img_art
+          src: album_art
+      - script.execute: refresh
+    on_error:
+      - lambda: id(art_ready) = false;
+      - script.execute: refresh
+
+# ---------------------------------------------------------------- layout
+#
+#   +--------------------------------------------+
+#   |  NOW PLAYING                               |  status, full width
+#   |  +-----------+   Title (up to 3 lines)     |
+#   |  |  200x200  |   Artist (2 lines)          |
+#   |  |    art    |   Album (2 lines)           |
+#   |  +-----------+                             |
+#   +--------------------------------------------+
 
 lvgl:
   displays: [amoled]
@@ -135,38 +173,44 @@ lvgl:
         - label:
             id: lbl_status
             x: 24
-            y: 40
+            y: 60
             width: 432
             text: "WAITING FOR HOME ASSISTANT"
             text_font: font_status
             text_color: 0x1DB954
             long_mode: dot
+        - image:
+            id: img_art
+            x: 24
+            y: 140
+            src: album_art
+            hidden: true
         - label:
             id: lbl_title
-            x: 24
-            y: 96
-            width: 432
-            height: 156
+            x: 244
+            y: 140
+            width: 212
+            height: 114
             text: ""
             text_font: font_title
             text_color: 0xFFFFFF
             long_mode: dot
         - label:
             id: lbl_artist
-            x: 24
-            y: 268
-            width: 432
-            height: 84
+            x: 244
+            y: 262
+            width: 212
+            height: 64
             text: ""
             text_font: font_artist
             text_color: 0xC8C8C8
             long_mode: dot
         - label:
             id: lbl_album
-            x: 24
-            y: 368
-            width: 432
-            height: 72
+            x: 244
+            y: 332
+            width: 212
+            height: 56
             text: ""
             text_font: font_album
             text_color: 0x8C8C8C
@@ -202,6 +246,27 @@ text_sensor:
     internal: true
     on_value:
       - script.execute: refresh
+  - platform: homeassistant
+    id: ma_picture
+    entity_id: ${player}
+    attribute: entity_picture
+    internal: true
+    on_value:
+      - if:
+          condition:
+            lambda: return !x.empty();
+          then:
+            - online_image.set_url:
+                id: album_art
+                url: !lambda |-
+                  // entity_picture is usually a path ("/api/media_player_proxy/...");
+                  // occasionally a full URL. Only prefix HA's address for paths.
+                  if (x.rfind("http", 0) == 0) return x;
+                  return std::string("${ha_url}") + x;
+            - component.update: album_art
+          else:
+            - lambda: id(art_ready) = false;
+            - script.execute: refresh
 
 # ---------------------------------------------------------- render
 
@@ -226,6 +291,7 @@ script:
             - lvgl.label.update:
                 id: lbl_album
                 text: ""
+            - lvgl.widget.hide: img_art
             - light.turn_on: panel
           else:
             - if:
@@ -248,6 +314,13 @@ script:
                   - lvgl.label.update:
                       id: lbl_album
                       text: !lambda return id(ma_album).state;
+                  - if:
+                      condition:
+                        lambda: return id(art_ready);
+                      then:
+                        - lvgl.widget.show: img_art
+                      else:
+                        - lvgl.widget.hide: img_art
                   - light.turn_on: panel
                 else:
                   - lvgl.label.update:
@@ -262,4 +335,5 @@ script:
                   - lvgl.label.update:
                       id: lbl_album
                       text: ""
+                  - lvgl.widget.hide: img_art
                   - light.turn_off: panel
