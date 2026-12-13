@@ -31,6 +31,9 @@ esphome:
       - script.execute: act_next
       - delay: 1s
       - snapshot.take: {filename: 4-long-title.bmp}
+      - script.execute: act_next
+      - delay: 1s
+      - snapshot.take: {filename: 4b-local-source.bmp}
       - script.execute: {id: screen_sleep, reason: "shots"}
       - delay: 600ms
       - snapshot.take: {filename: 5-asleep.bmp}

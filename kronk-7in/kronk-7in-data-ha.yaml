@@ -42,7 +42,27 @@ text_sensor:
   - {platform: homeassistant, id: kronk_label,    entity_id: "${kronk_entity}", attribute: label,    internal: true, on_value: [script.execute: refresh]}
   - {platform: homeassistant, id: kronk_headline, entity_id: "${kronk_entity}", attribute: headline, internal: true, on_value: [script.execute: refresh]}
   - {platform: homeassistant, id: kronk_body,     entity_id: "${kronk_entity}", attribute: body,     internal: true, on_value: [script.execute: refresh]}
-  - {platform: homeassistant, id: ma_uri, entity_id: "${player}", attribute: media_content_id, internal: true}
+  - platform: homeassistant
+    id: ma_uri
+    entity_id: ${player}
+    attribute: media_content_id
+    internal: true
+    on_value:
+      - script.execute: refresh
+      # Pandora: look up the station (not in HA's attributes; MA has it).
+      - if:
+          condition:
+            lambda: return x.rfind("pandora://", 0) == 0;
+          then:
+            - script.execute: fetch_station
+          else:
+            - if:
+                condition:
+                  lambda: return !id(ma_station).state.empty();
+                then:
+                  - text_sensor.template.publish: {id: ma_station, state: ""}
+  # Pandora station name, filled in by fetch_station.
+  - {platform: template, id: ma_station, internal: true, on_value: [script.execute: refresh]}
   - {platform: homeassistant, id: ma_muted, entity_id: "${player}", attribute: is_volume_muted, internal: true, on_value: [script.execute: draw_volume]}
   - platform: homeassistant
     id: ma_picture
@@ -172,6 +192,39 @@ script:
                   - logger.log: {level: WARN, format: "dislike request failed, not skipping"}
           else:
             - logger.log: {level: WARN, format: "dislike: no current track URI, nothing sent"}
+
+  # Pandora station: MA's queue lists what playback was started from
+  # ("sources"); for a station that's a radio item named e.g. "Groove Armada
+  # Radio". Runs once per Pandora track change (~10 KB reply).
+  - id: fetch_station
+    mode: queued
+    max_runs: 2
+    then:
+      - http_request.post:
+          url: ${ma_url}/api
+          request_headers:
+            Content-Type: application/json
+            Authorization: !secret ma_auth
+          body: '{"command":"player_queues/get","args":{"queue_id":"${ma_player_id}"}}'
+          capture_response: true
+          max_response_buffer_size: 32kB
+          on_response:
+            - lambda: |-
+                std::string station;
+                if (response->status_code == 200) {
+                  json::parse_json(body, [&station](JsonObject root) -> bool {
+                    // the last radio item started on this queue
+                    for (JsonObject src : root["sources"].as<JsonArray>())
+                      if (src["media_type"] == "radio") station = src["name"] | "";
+                    return true;
+                  });
+                } else {
+                  ESP_LOGW("station", "MA queue -> HTTP %d", response->status_code);
+                }
+                ESP_LOGI("station", "%s", station.empty() ? "(none)" : station.c_str());
+                if (station != id(ma_station).state) id(ma_station).publish_state(station);
+          on_error:
+            - logger.log: {level: WARN, format: "station lookup failed"}
 
   - id: act_mute
     parameters:

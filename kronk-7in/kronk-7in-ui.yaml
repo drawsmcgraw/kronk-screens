@@ -35,6 +35,9 @@
 #                act_volume (parameter: level, float 0..1)
 #                act_mute (parameter: muted, bool)
 #   text_sensor: ma_muted ("True"/"False", HA's is_volume_muted)
+#   text_sensor: ma_uri (track's MA URI, HA's media_content_id) -> source icon;
+#                its on_value must run refresh
+#   text_sensor: ma_station (Pandora station name, "" if none); on_value -> refresh
 #                act_brightness (parameter: level, float 0..1) - from the
 #                hardware file (real backlight) or the simulator (no-op);
 #                whoever owns the backlight also keeps brightness_level current
@@ -59,6 +62,9 @@ substitutions:
   night_start: "22"
   night_end: "6"
   sleep_grace: 60s
+  # Music-source icon (top right of Now Playing): "mono" = grey like the other
+  # icons, "color" = brand colours. Picks icons/src_<source>_<style>.svg.
+  source_icons: mono
 
 globals:
   - id: art_ready
@@ -137,6 +143,7 @@ image:
       - {file: icons/artist.svg, id: ic_artist, resize: 20x20}
       - {file: icons/title.svg, id: ic_title, resize: 20x20}
       - {file: icons/album.svg, id: ic_album, resize: 20x20}
+      - {file: icons/station.svg, id: ic_station, resize: 20x20}
       - {file: icons/prev.svg, id: ic_prev, resize: 36x36}
       - {file: icons/play.svg, id: ic_play, resize: 36x36}
       - {file: icons/pause.svg, id: ic_pause, resize: 36x36}
@@ -148,6 +155,10 @@ image:
       - {file: icons/volume.svg, id: ic_volume, resize: 38x38}
       - {file: icons/brightness.svg, id: ic_brightness, resize: 38x38}
       - {file: icons/volume_mute.svg, id: ic_volume_mute, resize: 38x38}
+      # Music source (logos: Simple Icons, CC0)
+      - {file: "icons/src_pandora_${source_icons}.svg", id: ic_src_pandora, resize: 32x32}
+      - {file: "icons/src_ytmusic_${source_icons}.svg", id: ic_src_ytmusic, resize: 32x32}
+      - {file: "icons/src_local_${source_icons}.svg", id: ic_src_local, resize: 32x32}
 
   # Album art, downloaded at two sizes (big cover, Kronk-header thumbnail).
   - platform: online_image
@@ -292,12 +303,19 @@ lvgl:
                         - image: {src: ic_artist}
                         - label:
                             id: lbl_artist
-                            width: 568
+                            width: 516          # leaves room for the source icon
                             height: 28
                             text: ""
                             text_font: font_24
                             text_color: ${c_muted}
                             long_mode: dot
+                  # Music source icon, top right (hidden when unknown / "library").
+                  - image:
+                      id: img_source
+                      x: 952
+                      y: 39
+                      src: ic_src_local
+                      hidden: true
                   - obj:
                       x: 380
                       y: 92
@@ -328,6 +346,27 @@ lvgl:
                         - image: {src: ic_album}
                         - label:
                             id: lbl_album
+                            width: 568
+                            height: 28
+                            text: ""
+                            text_font: font_24
+                            text_color: ${c_muted}
+                            long_mode: dot
+                  # Pandora station (only for Pandora tracks with a known station)
+                  - obj:
+                      id: row_station
+                      x: 380
+                      y: 208
+                      width: 604
+                      height: 30
+                      styles: flex_row
+                      scrollable: false
+                      hidden: true
+                      layout: {type: FLEX, flex_flow: ROW, flex_align_cross: CENTER}
+                      widgets:
+                        - image: {src: ic_station}
+                        - label:
+                            id: lbl_station
                             width: 568
                             height: 28
                             text: ""
@@ -1604,9 +1643,30 @@ script:
             }
           }
       - script.execute: draw_rating
+      # Music source from the track's MA URI scheme: "ytmusic--x1y2://track/..."
+      # -> "ytmusic". "library://" (played from MA's library view) doesn't say
+      # which service streams it, so it gets no icon, like anything unknown.
+      - lambda: |-
+          const std::string &uri = id(ma_uri).state;
+          std::string p = uri.substr(0, uri.find("://"));
+          p = p.substr(0, p.find("--"));
+          std::remove_const_t<decltype(id(ic_src_local))> src = nullptr;   // same type draw_volume passes
+          if (p == "pandora") src = id(ic_src_pandora);
+          else if (p == "ytmusic") src = id(ic_src_ytmusic);
+          else if (p.rfind("filesystem", 0) == 0) src = id(ic_src_local);
+          if (src && uri.find("://") != std::string::npos) {
+            lv_image_set_src(id(img_source), src);
+            lv_obj_set_hidden(id(img_source), false);
+          } else {
+            lv_obj_set_hidden(id(img_source), true);
+          }
       - lvgl.label.update: {id: lbl_title,  text: !lambda return id(ma_title).state;}
       - lvgl.label.update: {id: lbl_artist, text: !lambda return id(ma_artist).state;}
       - lvgl.label.update: {id: lbl_album,  text: !lambda return id(ma_album).state;}
+      - lambda: |-
+          bool show = id(ma_uri).state.rfind("pandora://", 0) == 0 && !id(ma_station).state.empty();
+          if (show) lv_label_set_text(id(lbl_station), id(ma_station).state.c_str());
+          lv_obj_set_hidden(id(row_station), !show);
       - lvgl.label.update: {id: lbl_head_artist, text: !lambda return id(ma_artist).state;}
       - lvgl.label.update: {id: lbl_head_title,  text: !lambda return id(ma_title).state;}
       - lvgl.label.update: {id: lbl_kronk_label,    text: !lambda return id(kronk_label).state;}

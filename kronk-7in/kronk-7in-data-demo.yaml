@@ -14,6 +14,8 @@ text_sensor:
   - {platform: template, id: ma_album}
   - {platform: template, id: ma_picture}
   - {platform: template, id: ma_muted}
+  - {platform: template, id: ma_uri}
+  - {platform: template, id: ma_station}
   - {platform: template, id: kronk_label}
   - {platform: template, id: kronk_headline}
   - {platform: template, id: kronk_body}
@@ -40,16 +42,18 @@ script:
   - id: demo_load_track
     then:
       - lambda: |-
-          struct T { const char *title, *artist, *album; float dur; };
+          struct T { const char *title, *artist, *album; float dur; const char *uri; };
           static const T tracks[] = {
-            {"Slow Lights", "Harbor Static", "Low Tide Radio", 228},
-            {"A Much Longer Song Title That Will Not Fit On One Line", "Some Artist", "Album", 3725},
-            {"Paper Boats", "The Quiet Hours", "Undertow", 191},
+            {"Slow Lights", "Harbor Static", "Low Tide Radio", 228, "pandora://track/TR:1"},
+            {"A Much Longer Song Title That Will Not Fit On One Line", "Some Artist", "Album", 3725, "ytmusic--demo://track/abc"},
+            {"Paper Boats", "The Quiet Hours", "Undertow", 191, "filesystem_local--demo://track/1"},
           };
           const T &t = tracks[id(demo_track) % 3];
           id(ma_title).publish_state(t.title);
           id(ma_artist).publish_state(t.artist);
           id(ma_album).publish_state(t.album);
+          id(ma_uri).publish_state(t.uri);
+          id(ma_station).publish_state(strncmp(t.uri, "pandora://", 10) == 0 ? "Groove Armada Radio" : "");
           id(ma_duration).publish_state(t.dur);
           id(ma_position).publish_state(0);
           id(pos_millis) = millis();
