@@ -1,0 +1,51 @@
+# Kronk 7" UI in a desktop window (1024x600). Mouse = touch; drag to swipe.
+#   esphome run kronk-7in-sim.yaml
+# Uses fake data. For live HA data swap the data package to
+# kronk-7in-data-ha.yaml and add the device in HA by this PC's IP.
+#
+# Needs: sudo apt install build-essential pkg-config libsdl2-dev
+
+esphome:
+  name: kronk-7in-sim
+
+host:
+
+# clock for the progress bar (the device gets it from HA)
+time:
+  - platform: host
+    id: ha_time
+
+logger:
+
+packages:
+  ui: !include kronk-7in-ui.yaml
+  data: !include kronk-7in-data-demo.yaml
+
+http_request:
+
+display:
+  - platform: sdl
+    id: screen
+    dimensions:
+      width: 1024
+      height: 600
+    snapshot_key: SDLK_F12      # press F12 to save a screenshot (BMP)
+    auto_clear_enabled: false
+    update_interval: never
+
+touchscreen:
+  - platform: sdl
+    display: screen
+    on_release:
+      - script.execute: on_touch
+
+# The simulator has no backlight; the brightness bar just records the value.
+script:
+  - id: act_brightness
+    parameters:
+      level: float
+    then:
+      - logger.log: {format: "brightness %.0f%%", args: [level * 100]}
+  - id: act_screen_off
+    then:
+      - logger.log: "backlight off (simulated)"

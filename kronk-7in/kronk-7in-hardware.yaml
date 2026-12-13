@@ -1,0 +1,156 @@
+# Waveshare ESP32-S3-Touch-LCD-7B hardware (1024x600 RGB LCD, GT911 touch).
+# Included by kronk-7in.yaml.
+#
+# Sources: docs.waveshare.com/ESP32-S3-Touch-LCD-7B (pin tables) and
+# github.com/waveshareteam/ESP32-S3-Touch-LCD-7B, examples/Arduino/06_LCD
+# (rgb_lcd_port.h/.cpp: pins, 30 MHz pclk, porches, pclk active-low;
+# io_extension.h: expander at 0x24, IO1 touch reset, IO2 backlight/DISP,
+# IO3 LCD reset, IO4 SD CS, IO5 USB(0)/CAN(1) select, IO6 LCD_VDD_EN).
+#
+# The IO expander is Waveshare's CH32V003 firmware, which ESPHome supports as
+# waveshare_io_ch32v003 (GPIO, backlight PWM, battery ADC).
+
+esp32:
+  variant: esp32s3
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    advanced:
+      # Code runs from PSRAM so flash access doesn't stall the RGB panel
+      # (the usual cure for flicker/drift on ESP32-S3 RGB displays).
+      execute_from_psram: true
+
+# Logs to the UART1 USB-C port (CH343), the one used for flashing.
+# ESPHome's ESP32-S3 default is the native USB port instead.
+logger:
+  hardware_uart: UART0
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+i2c:
+  id: bus_i2c
+  sda: GPIO8
+  scl: GPIO9
+  frequency: 400kHz
+
+waveshare_io_ch32v003:
+  id: exio
+  i2c_id: bus_i2c
+
+display:
+  - platform: mipi_rgb
+    id: screen
+    model: RPI             # generic RGB panel with no init commands (ST7262); all values below are the 7B's
+    dimensions:
+      width: 1024
+      height: 600
+    color_order: RGB
+    pclk_frequency: 30MHz
+    pclk_inverted: true
+    hsync_pulse_width: 162
+    hsync_back_porch: 152
+    hsync_front_porch: 48
+    vsync_pulse_width: 45
+    vsync_back_porch: 13
+    vsync_front_porch: 3
+    de_pin: GPIO5
+    pclk_pin: GPIO7
+    hsync_pin: {number: GPIO46, ignore_strapping_warning: true}
+    vsync_pin: {number: GPIO3, ignore_strapping_warning: true}
+    data_pins:   # LSB first: R3-R7, G2-G7, B3-B7 (RGB565)
+      red: [GPIO1, GPIO2, GPIO42, GPIO41, GPIO40]
+      green:
+        - GPIO39
+        - {number: GPIO0, ignore_strapping_warning: true}
+        - {number: GPIO45, ignore_strapping_warning: true}
+        - GPIO48
+        - GPIO47
+        - GPIO21
+      blue: [GPIO14, GPIO38, GPIO18, GPIO17, GPIO10]
+    reset_pin: {waveshare_io_ch32v003: exio, number: 3}
+    enable_pin:
+      - {waveshare_io_ch32v003: exio, number: 6}   # LCD_VDD_EN
+      - {waveshare_io_ch32v003: exio, number: 2}   # DISP (backlight on)
+    auto_clear_enabled: false
+    update_interval: never     # LVGL redraws
+
+# Backlight brightness: the expander's PWM. Exposed to HA as "Backlight".
+output:
+  - platform: waveshare_io_ch32v003
+    id: backlight_pwm
+    waveshare_io_ch32v003_id: exio
+    # The 7B's backlight driver is active-low: a higher PWM duty is dimmer.
+    # (Confirmed on the device 2026-12-04: 100% looked dim, 10% bright.)
+    inverted: true
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Backlight
+    output: backlight_pwm
+    # Always on at boot (at the saved brightness), even if it was asleep:
+    # at night the sleep countdown puts it back to sleep once the clock syncs.
+    restore_mode: RESTORE_AND_ON
+    default_transition_length: 250ms
+    # Keep the on-screen brightness bar in step with changes made from HA.
+    # Read remote_values (the TARGET), not current_values: on_state fires at
+    # the start of the 250 ms fade, when current_values still holds the old
+    # level, and writing that back made the bar lag one tap behind.
+    on_state:
+      - lambda: |-
+          const auto &target = id(backlight).remote_values;
+          if (target.is_on() && target.get_brightness() > 0)
+            id(brightness_level) = target.get_brightness();
+      - script.execute: draw_brightness
+      # Turned off/on from HA: go through the same sleep/wake path, so a tap
+      # still wakes it. (Our own sleep/wake set screen_awake first, so these
+      # don't fire for them.)
+      - if:
+          condition:
+            lambda: return !id(backlight).remote_values.is_on() && id(screen_awake);
+          then:
+            - script.execute: {id: screen_sleep, reason: "backlight turned off"}
+      - if:
+          condition:
+            lambda: return id(backlight).remote_values.is_on() && !id(screen_awake);
+          then:
+            - script.execute: {id: screen_wake, reason: "backlight turned on"}
+
+touchscreen:
+  - platform: gt911
+    id: touch
+    display: screen
+    i2c_id: bus_i2c
+    interrupt_pin: GPIO4
+    reset_pin: {waveshare_io_ch32v003: exio, number: 1}
+    on_release:
+      - script.execute: on_touch
+
+# Battery voltage via the expander's ADC (Waveshare's divider; ESPHome's
+# default 9.9 V reference matches it). Reads ~0 with no battery fitted.
+sensor:
+  - platform: waveshare_io_ch32v003
+    waveshare_io_ch32v003_id: exio
+    id: battery_voltage
+    name: Battery voltage
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 60s
+
+# Called by the UI's brightness bar (kronk-7in-ui.yaml).
+script:
+  - id: act_brightness
+    parameters:
+      level: float
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: !lambda return level;
+  # Called by screen_sleep (kronk-7in-ui.yaml).
+  - id: act_screen_off
+    then:
+      - light.turn_off: backlight

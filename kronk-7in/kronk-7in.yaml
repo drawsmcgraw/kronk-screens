@@ -1,0 +1,47 @@
+# Kronk 7" media display: Waveshare ESP32-S3-Touch-LCD-7B.
+#   hardware  kronk-7in-hardware.yaml
+#   screens   kronk-7in-ui.yaml        (same UI as the simulator)
+#   data      kronk-7in-data-ha.yaml   (reads HA; buttons call Music Assistant)
+#
+# Before the buttons work: set ma_player_id below, and ma_auth in
+# ~/esphome/secrets.yaml ("Bearer <MA long-lived token>").
+#
+#   esphome run kronk-7in.yaml --device waveshare-esp32-s3-7in-01.local   (after the first flash)
+
+esphome:
+  name: waveshare-esp32-s3-7in-01
+  friendly_name: Waveshare ESP32-S3 7in 01
+
+substitutions:
+  # Which player the panel follows (HA entity for display, MA id for buttons).
+  # Office Satellite1 (used for testing): media_player.satellite1_d8d1bc / up14c19fd8d1bc
+  player: media_player.home_assistant_voice_0ac919_pe_01   # kitchen Voice PE
+  ma_player_id: up20f83b0ac919                             # MA id of the kitchen Voice PE
+
+packages:
+  hardware: !include kronk-7in-hardware.yaml
+  ui: !include kronk-7in-ui.yaml
+  data: !include kronk-7in-data-ha.yaml
+
+api:
+  encryption:
+    key: !secret kronk_7in_api_key
+  on_client_connected:
+    - script.execute: refresh
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap: {}
+
+captive_portal:
+
+http_request:
+  verify_ssl: false
+  timeout: 10s
+
+lvgl:
+  displays: [screen]

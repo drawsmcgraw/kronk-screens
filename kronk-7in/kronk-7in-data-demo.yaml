@@ -1,0 +1,90 @@
+# Fake data for the Kronk 7" UI, so the simulator works without Home Assistant.
+# Buttons act locally: play/pause toggles, next/prev step through the tracks
+# below, the volume bar sets the volume. Values match the design mockup.
+
+globals:
+  - id: demo_track
+    type: int
+    initial_value: "0"
+
+text_sensor:
+  - {platform: template, id: ma_state}
+  - {platform: template, id: ma_title}
+  - {platform: template, id: ma_artist}
+  - {platform: template, id: ma_album}
+  - {platform: template, id: ma_picture}
+  - {platform: template, id: ma_muted}
+  - {platform: template, id: kronk_label}
+  - {platform: template, id: kronk_headline}
+  - {platform: template, id: kronk_body}
+
+sensor:
+  - {platform: template, id: ma_duration}
+  - {platform: template, id: ma_position}
+  - {platform: template, id: ma_volume}
+
+esphome:
+  on_boot:
+    priority: -50
+    then:
+      - text_sensor.template.publish: {id: kronk_label,    state: "> KRONK · WEATHER"}
+      - text_sensor.template.publish: {id: kronk_headline, state: "Overcast, 41°F"}
+      - text_sensor.template.publish: {id: kronk_body,     state: "High 48° / Low 33°\nRain likely after 6 PM."}
+      - sensor.template.publish: {id: ma_volume, state: 0.35}
+      - text_sensor.template.publish: {id: ma_muted, state: "False"}
+      - text_sensor.template.publish: {id: ma_state, state: playing}
+      - script.execute: demo_load_track
+      - sensor.template.publish: {id: ma_position, state: 74}
+
+script:
+  - id: demo_load_track
+    then:
+      - lambda: |-
+          struct T { const char *title, *artist, *album; float dur; };
+          static const T tracks[] = {
+            {"Slow Lights", "Harbor Static", "Low Tide Radio", 228},
+            {"A Much Longer Song Title That Will Not Fit On One Line", "Some Artist", "Album", 3725},
+            {"Paper Boats", "The Quiet Hours", "Undertow", 191},
+          };
+          const T &t = tracks[id(demo_track) % 3];
+          id(ma_title).publish_state(t.title);
+          id(ma_artist).publish_state(t.artist);
+          id(ma_album).publish_state(t.album);
+          id(ma_duration).publish_state(t.dur);
+          id(ma_position).publish_state(0);
+          id(pos_millis) = millis();
+      - script.execute: refresh
+  - id: act_prev
+    then:
+      - lambda: "id(ma_position).publish_state(0); id(pos_millis) = millis();"
+  - id: act_play_pause
+    then:
+      - lambda: |-
+          bool playing = id(ma_state).state == "playing";
+          // freeze/resume the position where it is
+          id(ma_position).publish_state(id(elapsed_s));
+          id(pos_millis) = millis();
+          id(ma_state).publish_state(playing ? "paused" : "playing");
+      - script.execute: refresh
+  - id: act_next
+    then:
+      - lambda: id(demo_track)++;
+      - script.execute: demo_load_track
+  - id: act_like
+    then:
+      - logger.log: "demo: thumbs up"
+  - id: act_dislike
+    then:
+      - logger.log: "demo: thumbs down"
+  - id: act_volume
+    parameters:
+      level: float
+    then:
+      - sensor.template.publish: {id: ma_volume, state: !lambda return level;}
+      - script.execute: draw_volume
+  - id: act_mute
+    parameters:
+      muted: bool
+    then:
+      - text_sensor.template.publish: {id: ma_muted, state: !lambda 'return muted ? "True" : "False";'}
+      - script.execute: draw_volume

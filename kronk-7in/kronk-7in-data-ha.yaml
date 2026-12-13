@@ -1,0 +1,191 @@
+# Data for the Kronk 7" UI: state from Home Assistant, buttons to Music Assistant.
+#
+#   Reads  (no HA setup needed): the player's state/attributes via ESPHome's
+#          homeassistant sensors.
+#   Writes (no HA setup needed): every button calls Music Assistant's JSON API
+#          directly (POST <ma_url>/api, Bearer token), so HA needs no scripts,
+#          rest_commands, or "allow actions" permission.
+#
+#   Button        MA API command
+#   prev/next     players/cmd/previous, players/cmd/next
+#   play/pause    players/cmd/play_pause
+#   volume        players/cmd/volume_set (0-100)
+#   mute          players/cmd/volume_mute
+#   thumbs up     players/add_currently_playing_to_favorites
+#   thumbs down   music/favorites/set_item {favorite: false}; when MA answers 200,
+#                 one players/cmd/next. MA stores the dislike and forwards it
+#                 to the provider (e.g. a Pandora thumbs down) but does not
+#                 skip by itself (confirmed 2026-12-04).
+#
+# Device secrets.yaml needs:
+#   ma_auth: "Bearer <Music Assistant long-lived token>"
+#   (MA: Settings -> your profile -> tokens. Ratings are saved for that user.)
+
+substitutions:
+  player: media_player.home_assistant_voice_0ac919_pe_01
+  ha_url: http://kronk.local:8123
+  ma_url: http://kronk.local:8095
+  # MA's id for the same player (MA: Settings -> Players -> the player).
+  ma_player_id: CHANGE_ME
+  # Kronk text output: one entity whose attributes carry the three lines.
+  kronk_entity: sensor.kronk_output
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+text_sensor:
+  - {platform: homeassistant, id: ma_state,  entity_id: "${player}", internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: ma_title,  entity_id: "${player}", attribute: media_title,      internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: ma_artist, entity_id: "${player}", attribute: media_artist,     internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: ma_album,  entity_id: "${player}", attribute: media_album_name, internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: kronk_label,    entity_id: "${kronk_entity}", attribute: label,    internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: kronk_headline, entity_id: "${kronk_entity}", attribute: headline, internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: kronk_body,     entity_id: "${kronk_entity}", attribute: body,     internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: ma_uri, entity_id: "${player}", attribute: media_content_id, internal: true}
+  - {platform: homeassistant, id: ma_muted, entity_id: "${player}", attribute: is_volume_muted, internal: true, on_value: [script.execute: draw_volume]}
+  - platform: homeassistant
+    id: ma_picture
+    entity_id: ${player}
+    attribute: entity_picture
+    internal: true
+    on_value:
+      - if:
+          condition:
+            lambda: return !x.empty();
+          then:
+            - script.execute:
+                id: set_art
+                url: !lambda 'return x.rfind("http", 0) == 0 ? x : std::string("${ha_url}") + x;'
+          else:
+            - lambda: id(art_ready) = false;
+            - script.execute: refresh
+  - platform: homeassistant
+    id: ma_position_updated
+    entity_id: ${player}
+    attribute: media_position_updated_at
+    internal: true
+    on_value:
+      - lambda: |-
+          // HA sends str(datetime): "2026-11-27 17:44:39.123456+00:00". -> Unix seconds.
+          int Y, M, D, h, m; float s; char sep;
+          id(pos_millis) = millis();
+          if (sscanf(x.c_str(), "%d-%d-%d%c%d:%d:%f", &Y, &M, &D, &sep, &h, &m, &s) != 7) {
+            id(pos_epoch) = 0;
+            return;
+          }
+          int y = Y - (M <= 2);
+          int era = (y >= 0 ? y : y - 399) / 400;
+          unsigned yoe = (unsigned) (y - era * 400);
+          unsigned doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+          unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+          long days = era * 146097L + (long) doe - 719468L;
+          double ep = days * 86400.0 + h * 3600 + m * 60 + s;
+          if (x.size() > 19) {
+            const char *p = strpbrk(x.c_str() + 19, "+-");
+            if (p) {
+              int oh = 0, om = 0;
+              sscanf(p + 1, "%d:%d", &oh, &om);
+              ep -= (*p == '-' ? -1 : 1) * (oh * 3600 + om * 60);
+            }
+          }
+          id(pos_epoch) = ep;
+
+sensor:
+  - {platform: homeassistant, id: ma_duration, entity_id: "${player}", attribute: media_duration, internal: true, on_value: [script.execute: refresh]}
+  - {platform: homeassistant, id: ma_position, entity_id: "${player}", attribute: media_position, internal: true, on_value: [lambda: "id(pos_millis) = millis();"]}
+  - {platform: homeassistant, id: ma_volume,   entity_id: "${player}", attribute: volume_level,   internal: true, on_value: [script.execute: draw_volume]}
+
+script:
+  # One Music Assistant API call: {"command": cmd, "args": <args JSON>}.
+  - id: ma_call
+    mode: queued
+    parameters:
+      cmd: string
+      args: string
+    then:
+      - http_request.post:
+          url: ${ma_url}/api
+          request_headers:
+            Content-Type: application/json
+            Authorization: !secret ma_auth
+          body: !lambda 'return std::string("{\"command\":\"") + cmd + "\",\"args\":" + args + "}";'
+          capture_response: true
+          max_response_buffer_size: 512
+          on_response:
+            - logger.log:
+                level: INFO
+                format: "MA %s %s -> HTTP %d %s"
+                args: [cmd.c_str(), args.c_str(), response->status_code, body.c_str()]
+          on_error:
+            - logger.log: {level: WARN, format: "MA %s: request failed", args: [cmd.c_str()]}
+
+  - id: act_prev
+    then:
+      - script.execute: {id: ma_call, cmd: players/cmd/previous, args: '{"player_id":"${ma_player_id}"}'}
+  - id: act_play_pause
+    then:
+      - script.execute: {id: ma_call, cmd: players/cmd/play_pause, args: '{"player_id":"${ma_player_id}"}'}
+  - id: act_next
+    then:
+      - script.execute: {id: ma_call, cmd: players/cmd/next, args: '{"player_id":"${ma_player_id}"}'}
+  - id: act_like
+    then:
+      - script.execute: {id: ma_call, cmd: players/add_currently_playing_to_favorites, args: '{"player_id":"${ma_player_id}"}'}
+  # Thumbs down: dislike, and only once MA confirms it, skip exactly once.
+  # Its own request (not ma_call) so the skip can wait for this reply.
+  - id: act_dislike
+    mode: single           # a second press while one is in flight is dropped
+    then:
+      - if:
+          condition:
+            lambda: return !id(ma_uri).state.empty();
+          then:
+            - http_request.post:
+                url: ${ma_url}/api
+                request_headers:
+                  Content-Type: application/json
+                  Authorization: !secret ma_auth
+                body: !lambda |-
+                  std::string uri;
+                  for (char c : id(ma_uri).state) {        // JSON-escape the URI
+                    if (c == '"' || c == '\\') uri += '\\';
+                    uri += c;
+                  }
+                  return std::string("{\"command\":\"music/favorites/set_item\",\"args\":{\"item\":\"")
+                         + uri + "\",\"favorite\":false}}";
+                capture_response: true
+                max_response_buffer_size: 512
+                on_response:
+                  - logger.log:
+                      level: INFO
+                      format: "MA dislike %s -> HTTP %d %s"
+                      args: [id(ma_uri).state.c_str(), response->status_code, body.c_str()]
+                  - if:
+                      condition:
+                        lambda: return response->status_code == 200;
+                      then:
+                        - script.execute: {id: ma_call, cmd: players/cmd/next, args: '{"player_id":"${ma_player_id}"}'}
+                      else:
+                        - logger.log: {level: WARN, format: "dislike not confirmed, not skipping"}
+                on_error:
+                  - logger.log: {level: WARN, format: "dislike request failed, not skipping"}
+          else:
+            - logger.log: {level: WARN, format: "dislike: no current track URI, nothing sent"}
+
+  - id: act_mute
+    parameters:
+      muted: bool
+    then:
+      - script.execute:
+          id: ma_call
+          cmd: players/cmd/volume_mute
+          args: !lambda 'return std::string("{\"player_id\":\"${ma_player_id}\",\"muted\":") + (muted ? "true" : "false") + "}";'
+  - id: act_volume
+    parameters:
+      level: float
+    then:
+      - script.execute:
+          id: ma_call
+          cmd: players/cmd/volume_set
+          args: !lambda 'return std::string("{\"player_id\":\"${ma_player_id}\",\"volume_level\":") + to_string((int) lroundf(level * 100)) + "}";'

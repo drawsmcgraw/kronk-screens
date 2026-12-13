@@ -1,0 +1,1768 @@
+# Kronk 7" media player UI (1024x600), shared by the simulator and the device.
+#
+# Design source: pai-workspace/kronk-7-inch-ui ("Now Playing — Kronk output",
+# Claude Design). Values below are copied from Main.dc.html.
+#
+# Two screens in a tileview; swipe left/right between them:
+#   tile_player  cover 300x300, artist / title / album, progress, transport,
+#                thumbs up/down.          Tap the cover  -> Kronk screen.
+#   tile_kronk   small cover + "artist  title" header, Kronk text output.
+#                                         Tap the header -> player screen.
+# The 20-segment volume bar sits on LVGL's top layer, so it shows on both
+# screens. Tap a segment to set the volume (segment n = n*5 %); tap the
+# speaker to mute. Swipe down from the top centre for the brightness panel
+# (same bar style); swipe it up, tap outside it, or wait 6 s to close it.
+#
+# Screen sleep (event-driven, no polling):
+#   - Tap the sun icon in the brightness panel -> sleep, any time of day.
+#   - Night (night_start..night_end): sleep once nothing has played and nobody
+#     has touched the screen for sleep_grace. One restartable countdown
+#     (night_countdown) is started/cancelled by events: the night_start clock
+#     tick, clock sync after boot, music stopping/starting, and touches.
+#     Music starting at night does NOT wake the screen.
+#   - night_end clock tick -> wake.
+#   - While asleep a black full-screen layer (sleep_shield) sits on top; the
+#     tap that wakes the screen lands on it, so it never presses a button.
+#   All sleeping/waking goes through screen_sleep / screen_wake.
+#
+# This file only draws. It expects a data package to provide:
+#   text_sensor: ma_state ma_title ma_artist ma_album ma_picture
+#                kronk_label kronk_headline kronk_body
+#   sensor:      ma_duration ma_position ma_volume (0..1)
+#   time:        ha_time
+#   UI script the data package calls: set_art(url) when the art URL changes.
+#   script:      act_prev act_play_pause act_next act_like act_dislike
+#                act_volume (parameter: level, float 0..1)
+#                act_mute (parameter: muted, bool)
+#   text_sensor: ma_muted ("True"/"False", HA's is_volume_muted)
+#                act_brightness (parameter: level, float 0..1) - from the
+#                hardware file (real backlight) or the simulator (no-op);
+#                whoever owns the backlight also keeps brightness_level current
+#   script:      act_screen_off - backlight off (hardware) / no-op (simulator)
+#   The touchscreen's on_release must run script on_touch.
+# kronk-7in-data-ha.yaml wires those to Home Assistant;
+# kronk-7in-data-demo.yaml fakes them for the simulator.
+#
+# Not carried over from the design: the striped cover placeholder (plain
+# panel instead) and the animated cover shrink between views (the swipe
+# replaces it).
+
+substitutions:
+  c_bg: "0x0E0F0E"
+  c_fg: "0xEDEDE8"
+  c_muted: "0x8A8C86"
+  c_line: "0x2E302D"
+  c_panel: "0x1B1D1A"
+  c_head: "0x1E201D"
+  accent: "0x1D5435"
+  # Screen sleep: night window (hours, local time) and the grace period.
+  night_start: "22"
+  night_end: "6"
+  sleep_grace: 60s
+
+globals:
+  - id: art_ready
+    type: bool
+    initial_value: "false"
+  - id: pos_epoch          # media_position_updated_at as Unix seconds (0 = unknown)
+    type: double
+    initial_value: "0"
+  - id: pos_millis         # millis() when the position last arrived (fallback clock)
+    type: uint32_t
+    initial_value: "0"
+  - id: elapsed_s
+    type: float
+    initial_value: "0"
+  - id: rating             # 0 none, 1 thumbs up, -1 thumbs down; reset on track change
+    type: int
+    initial_value: "0"
+  - id: last_title
+    type: std::string
+    initial_value: '""'
+  # Album-art queue: one download at a time, always ending on the newest URL.
+  - id: art_want           # newest art URL asked for
+    type: std::string
+    initial_value: '""'
+  - id: art_fetching       # URL of the download in progress
+    type: std::string
+    initial_value: '""'
+  - id: art_done           # URL of the last finished download
+    type: std::string
+    initial_value: '""'
+  - id: art_busy
+    type: bool
+    initial_value: "false"
+  - id: art_started        # millis() when the current download began (stuck guard)
+    type: uint32_t
+    initial_value: "0"
+  - id: pull_start_y       # y where a drag on the pull-down zone / panel started
+    type: int
+    initial_value: "0"
+  - id: pull_opened        # the current drag already opened/closed the panel
+    type: bool
+    initial_value: "false"
+  - id: brightness_level   # 0..1, kept up to date by the hardware (or simulator)
+    type: float
+    initial_value: "1.0"
+  - id: screen_awake       # false while the screen sleeps (shield up, backlight off)
+    type: bool
+    initial_value: "true"
+  - id: was_playing        # last seen player_active(), to spot start/stop
+    type: bool
+    initial_value: "false"
+
+# ---------------------------------------------------------------- fonts
+
+font:
+  - {file: "gfonts://Cutive+Mono", id: font_52, size: 52, bpp: 4, glyphsets: [GF_Latin_Core]}
+  - {file: "gfonts://Cutive+Mono", id: font_34, size: 34, bpp: 4, glyphsets: [GF_Latin_Core]}
+  - {file: "gfonts://Cutive+Mono", id: font_24, size: 24, bpp: 4, glyphsets: [GF_Latin_Core]}
+  - {file: "gfonts://Cutive+Mono", id: font_20, size: 20, bpp: 4, glyphsets: [GF_Latin_Core]}
+  - {file: "gfonts://Cutive+Mono", id: font_16, size: 16, bpp: 4, glyphsets: [GF_Latin_Core]}
+  - {file: "gfonts://Cutive+Mono", id: font_14, size: 14, bpp: 4, glyphsets: [GF_Latin_Core]}
+  - {file: "gfonts://Cutive+Mono", id: font_12, size: 12, bpp: 4, glyphsets: [GF_Latin_Core]}
+  # Volume digits. Design: Silkscreen scaled to 7px-square pixels (5-pixel-tall
+  # digits = 35px ink) -> 56px font. bpp 1 keeps the pixel edges hard.
+  - {file: "gfonts://Silkscreen", id: font_vol, size: 56, bpp: 1, glyphs: "0123456789"}
+
+# ---------------------------------------------------------------- images
+
+image:
+  # Icons: the design's own SVGs (icons/), colours baked in.
+  - platform: file
+    defaults:
+      type: RGB565
+      transparency: alpha_channel
+    files:
+      - {file: icons/artist.svg, id: ic_artist, resize: 20x20}
+      - {file: icons/title.svg, id: ic_title, resize: 20x20}
+      - {file: icons/album.svg, id: ic_album, resize: 20x20}
+      - {file: icons/prev.svg, id: ic_prev, resize: 36x36}
+      - {file: icons/play.svg, id: ic_play, resize: 36x36}
+      - {file: icons/pause.svg, id: ic_pause, resize: 36x36}
+      - {file: icons/next.svg, id: ic_next, resize: 36x36}
+      - {file: icons/thumb_up.svg, id: ic_up, resize: 36x36}
+      - {file: icons/thumb_up_on.svg, id: ic_up_on, resize: 36x36}
+      - {file: icons/thumb_down.svg, id: ic_down, resize: 36x36}
+      - {file: icons/thumb_down_on.svg, id: ic_down_on, resize: 36x36}
+      - {file: icons/volume.svg, id: ic_volume, resize: 38x38}
+      - {file: icons/brightness.svg, id: ic_brightness, resize: 38x38}
+      - {file: icons/volume_mute.svg, id: ic_volume_mute, resize: 38x38}
+
+  # Album art, downloaded at two sizes (big cover, Kronk-header thumbnail).
+  - platform: online_image
+    id: album_art
+    url: http://localhost/
+    format: JPEG
+    type: RGB565
+    resize: 298x298
+    update_interval: never
+    on_download_finished:
+      - lambda: id(art_ready) = true;
+      - lvgl.image.update: {id: img_cover, src: album_art}
+      - script.execute: refresh
+      # then the thumbnail, from the same URL (never two downloads at once)
+      - online_image.set_url: {id: album_art_small, url: !lambda return id(art_fetching);, update: false}
+      - component.update: album_art_small
+    on_error:
+      - lambda: |-
+          id(art_ready) = false;
+          ESP_LOGW("art", "cover download failed: %s", id(art_fetching).c_str());
+          id(art_done) = id(art_fetching);
+          id(art_busy) = false;
+      - script.execute: refresh
+      - script.execute: art_next
+  - platform: online_image
+    id: album_art_small
+    url: http://localhost/
+    format: JPEG
+    type: RGB565
+    resize: 46x46
+    update_interval: never
+    on_download_finished:
+      - lvgl.image.update: {id: img_cover_small, src: album_art_small}
+      - lambda: "id(art_done) = id(art_fetching); id(art_busy) = false;"
+      - script.execute: art_next
+    on_error:
+      - lambda: "id(art_done) = id(art_fetching); id(art_busy) = false;"
+      - script.execute: art_next
+
+# ---------------------------------------------------------------- layout
+
+lvgl:
+  buffer_size: 25%
+  disp_bg_color: ${c_bg}
+  theme:
+    button:
+      bg_opa: TRANSP
+      border_width: 0
+      shadow_width: 0
+      radius: 0
+      pad_all: 0
+      pressed:
+        bg_color: ${c_panel}
+        bg_opa: COVER
+    obj:
+      radius: 0
+      scrollbar_mode: "OFF"
+  style_definitions:
+    - id: plain              # transparent, no border/padding container
+      bg_opa: TRANSP
+      border_width: 0
+      pad_all: 0
+      radius: 0
+    - id: flex_row
+      bg_opa: TRANSP
+      border_width: 0
+      pad_all: 0
+      pad_column: 16
+    - id: vol_seg
+      bg_opa: TRANSP
+      border_width: 1
+      border_color: ${c_line}
+      radius: 0
+      pad_all: 0
+
+  pages:
+    - id: main_page
+      bg_color: ${c_bg}
+      bg_opa: COVER
+      pad_all: 0
+      widgets:
+        - tileview:
+            id: tiles
+            x: 0
+            y: 0
+            width: 1024
+            height: 600
+            bg_opa: TRANSP
+            scrollbar_mode: "OFF"
+            tiles:
+              # ======================================================== player
+              - id: tile_player
+                row: 0
+                column: 0
+                dir: HOR
+                pad_all: 0
+                bg_opa: TRANSP
+                widgets:
+                  # Cover (tap -> Kronk screen)
+                  - button:
+                      id: btn_cover
+                      x: 40
+                      y: 40
+                      width: 300
+                      height: 300
+                      bg_color: ${c_panel}
+                      bg_opa: COVER
+                      border_width: 1
+                      border_color: ${c_line}
+                      on_click:
+                        - lvgl.tileview.select: {id: tiles, tile_id: tile_kronk, animated: true}
+                      widgets:
+                        - label:
+                            id: lbl_cover_placeholder
+                            align: CENTER
+                            text: "[ COVER ART ]"
+                            text_font: font_12
+                            text_color: ${c_muted}
+                            text_letter_space: 1
+                            bg_color: ${c_bg}
+                            bg_opa: COVER
+                            pad_top: 6
+                            pad_bottom: 6
+                            pad_left: 10
+                            pad_right: 10
+                        - image:
+                            id: img_cover
+                            align: CENTER
+                            src: album_art
+                            hidden: true
+
+                  # Track metadata: artist / title / album
+                  - obj:
+                      x: 380
+                      y: 40
+                      width: 604
+                      height: 30
+                      styles: flex_row
+                      scrollable: false
+                      layout: {type: FLEX, flex_flow: ROW, flex_align_cross: CENTER}
+                      widgets:
+                        - image: {src: ic_artist}
+                        - label:
+                            id: lbl_artist
+                            width: 568
+                            height: 28
+                            text: ""
+                            text_font: font_24
+                            text_color: ${c_muted}
+                            long_mode: dot
+                  - obj:
+                      x: 380
+                      y: 92
+                      width: 604
+                      height: 42
+                      styles: flex_row
+                      scrollable: false
+                      layout: {type: FLEX, flex_flow: ROW, flex_align_cross: CENTER}
+                      widgets:
+                        - image: {src: ic_title}
+                        - label:
+                            id: lbl_title
+                            width: 568
+                            height: 40
+                            text: ""
+                            text_font: font_34
+                            text_color: ${c_fg}
+                            long_mode: dot
+                  - obj:
+                      x: 380
+                      y: 156
+                      width: 604
+                      height: 30
+                      styles: flex_row
+                      scrollable: false
+                      layout: {type: FLEX, flex_flow: ROW, flex_align_cross: CENTER}
+                      widgets:
+                        - image: {src: ic_album}
+                        - label:
+                            id: lbl_album
+                            width: 568
+                            height: 28
+                            text: ""
+                            text_font: font_24
+                            text_color: ${c_muted}
+                            long_mode: dot
+
+                  # Progress: elapsed | 2px track with 4px fill | length
+                  - obj:
+                      id: timeline
+                      x: 380
+                      y: 306
+                      width: 604
+                      height: 24
+                      styles: plain
+                      hidden: true
+                      widgets:
+                        - label:
+                            id: lbl_elapsed
+                            x: 0
+                            align: LEFT_MID
+                            text: "0:00"
+                            text_font: font_16
+                            text_color: ${c_muted}
+                        - obj:
+                            x: 76
+                            align: LEFT_MID
+                            width: 452
+                            height: 2
+                            bg_color: ${c_line}
+                            bg_opa: COVER
+                            border_width: 0
+                            radius: 0
+                        - bar:
+                            id: bar_progress
+                            x: 76
+                            align: LEFT_MID
+                            width: 452
+                            height: 4
+                            min_value: 0
+                            max_value: 1000
+                            value: 0
+                            bg_opa: TRANSP
+                            radius: 0
+                            indicator:
+                              bg_color: ${c_fg}
+                              bg_opa: COVER
+                              radius: 0
+                        - label:
+                            id: lbl_duration
+                            align: RIGHT_MID
+                            text: "0:00"
+                            text_font: font_16
+                            text_color: ${c_muted}
+
+                  # Transport (left) and rating (right), 80x80 hit areas
+                  - button:
+                      x: 28
+                      y: 372
+                      width: 80
+                      height: 80
+                      on_click:
+                        - if:
+                            condition:
+                              lambda: return tap_ok("prev");
+                            then:
+                              - script.execute: act_prev
+                      widgets: [image: {align: CENTER, src: ic_prev}]
+                  - button:
+                      x: 124
+                      y: 372
+                      width: 80
+                      height: 80
+                      on_click:
+                        - if:
+                            condition:
+                              lambda: return tap_ok("play_pause");
+                            then:
+                              - script.execute: act_play_pause
+                      widgets: [image: {id: img_play, align: CENTER, src: ic_play}]
+                  - button:
+                      x: 220
+                      y: 372
+                      width: 80
+                      height: 80
+                      on_click:
+                        - if:
+                            condition:
+                              lambda: return tap_ok("next");
+                            then:
+                              - script.execute: act_next
+                      widgets: [image: {align: CENTER, src: ic_next}]
+                  - button:
+                      x: 820
+                      y: 372
+                      width: 80
+                      height: 80
+                      on_click:
+                        - if:
+                            condition:
+                              lambda: return tap_ok("thumbs_up");
+                            then:
+                              - lambda: "id(rating) = id(rating) == 1 ? 0 : 1;"
+                              - script.execute: draw_rating
+                              - if:
+                                  condition:
+                                    lambda: return id(rating) == 1;
+                                  then: [script.execute: act_like]
+                      widgets: [image: {id: img_up, align: CENTER, src: ic_up}]
+                  - button:
+                      x: 916
+                      y: 372
+                      width: 80
+                      height: 80
+                      on_click:
+                        - if:
+                            condition:
+                              lambda: return tap_ok("thumbs_down");
+                            then:
+                              - lambda: "id(rating) = id(rating) == -1 ? 0 : -1;"
+                              - script.execute: draw_rating
+                              - if:
+                                  condition:
+                                    lambda: return id(rating) == -1;
+                                  then: [script.execute: act_dislike]
+                      widgets: [image: {id: img_down, align: CENTER, src: ic_down}]
+
+              # ======================================================== kronk
+              - id: tile_kronk
+                row: 0
+                column: 1
+                dir: HOR
+                pad_all: 0
+                bg_opa: TRANSP
+                widgets:
+                  # Header wash + divider
+                  - obj:
+                      x: 0
+                      y: 0
+                      width: 1024
+                      height: 92
+                      border_width: 0
+                      radius: 0
+                      bg_color: ${c_head}
+                      bg_grad_color: ${c_bg}
+                      bg_grad_dir: VER
+                      bg_opa: COVER
+                  - obj:
+                      x: 0
+                      y: 92
+                      width: 1024
+                      height: 6
+                      border_width: 0
+                      radius: 0
+                      bg_color: ${c_panel}
+                      bg_opa: COVER
+                  # Small cover
+                  - obj:
+                      x: 40
+                      y: 32
+                      width: 48
+                      height: 48
+                      bg_color: ${c_panel}
+                      bg_opa: COVER
+                      border_width: 1
+                      border_color: ${c_line}
+                      pad_all: 0
+                      widgets:
+                        - image:
+                            id: img_cover_small
+                            align: CENTER
+                            src: album_art_small
+                            hidden: true
+                  # "artist  title" (tap -> player screen)
+                  - button:
+                      x: 104
+                      y: 32
+                      width: 880
+                      height: 48
+                      layout: {type: FLEX, flex_flow: ROW, flex_align_cross: CENTER, pad_column: 16}
+                      on_click:
+                        - lvgl.tileview.select: {id: tiles, tile_id: tile_player, animated: true}
+                      widgets:
+                        - label:
+                            id: lbl_head_artist
+                            text: ""
+                            text_font: font_20
+                            text_color: ${c_muted}
+                        - label:
+                            id: lbl_head_title
+                            text: ""
+                            text_font: font_20
+                            text_color: ${c_fg}
+                            long_mode: dot
+                            flex_grow: 1
+                  # Kronk text output (design: column, gap 20)
+                  - obj:
+                      x: 40
+                      y: 130
+                      width: 944
+                      height: 340
+                      styles: plain
+                      scrollable: false
+                      layout: {type: FLEX, flex_flow: COLUMN, pad_row: 20}
+                      widgets:
+                        - label:
+                            id: lbl_kronk_label
+                            width: 944
+                            text: ""
+                            text_font: font_14
+                            text_color: ${c_muted}
+                            text_letter_space: 2
+                        - label:
+                            id: lbl_kronk_headline
+                            width: 944
+                            text: ""
+                            text_font: font_52
+                            text_color: ${c_fg}
+                            text_line_space: 5
+                        - label:
+                            id: lbl_kronk_body
+                            width: 944
+                            text: ""
+                            text_font: font_24
+                            text_color: ${c_fg}
+                            text_line_space: 12
+
+  # Volume row on the top layer: visible on both screens, not swiped away.
+  top_layer:
+    widgets:
+        # Tap the speaker to mute / unmute.
+        - button:
+            x: 34
+            y: 500
+            width: 54
+            height: 56
+            on_click:
+              - if:
+                  condition:
+                    lambda: return tap_ok("mute");
+                  then:
+                    - script.execute: {id: act_mute, muted: !lambda "return !is_muted();"}
+            widgets:
+              - image:
+                  id: img_bar_icon
+                  align: CENTER
+                  src: ic_volume
+        - obj:
+            id: seg_0
+            x: 96
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 5}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_0
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_1
+            x: 141
+            y: 500
+            width: 38
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 10}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_1
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_2
+            x: 185
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 15}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_2
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_3
+            x: 230
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 20}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_3
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_4
+            x: 275
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 25}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_4
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_5
+            x: 320
+            y: 500
+            width: 38
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 30}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_5
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_6
+            x: 364
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 35}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_6
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_7
+            x: 409
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 40}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_7
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_8
+            x: 454
+            y: 500
+            width: 38
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 45}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_8
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_9
+            x: 498
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 50}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_9
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_10
+            x: 543
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 55}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_10
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_11
+            x: 588
+            y: 500
+            width: 38
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 60}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_11
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_12
+            x: 632
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 65}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_12
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_13
+            x: 677
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 70}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_13
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_14
+            x: 722
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 75}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_14
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_15
+            x: 766
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 80}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_15
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_16
+            x: 811
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 85}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_16
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_17
+            x: 856
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 90}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_17
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_18
+            x: 901
+            y: 500
+            width: 38
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 95}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_18
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+        - obj:
+            id: seg_19
+            x: 945
+            y: 500
+            width: 39
+            height: 56
+            styles: vol_seg
+            scrollable: false
+            scrollbar_mode: "OFF"
+            on_press:
+              - script.execute: {id: set_volume_pct, pct: 100}
+            widgets:
+              - label:
+                  y: -4
+                  id: seg_digit_19
+                  align: CENTER
+                  text: ""
+                  text_font: font_vol
+                  text_color: ${accent}
+
+        # ---- Brightness pull-down (swipe down from the top centre) ----
+        # Hint: a short line at the top edge.
+        - obj:
+            x: 488
+            y: 6
+            width: 48
+            height: 4
+            radius: 0
+            border_width: 0
+            bg_color: ${c_line}
+            bg_opa: COVER
+            clickable: false
+        # Grab zone: the top-centre strip. A swipe down that starts here opens
+        # the panel. It sits on the top layer, so it works on both screens.
+        - obj:
+            id: pull_zone
+            x: 312
+            y: 0
+            width: 400
+            height: 56
+            styles: plain
+            # Our own drag check instead of LVGL's swipe gesture: LVGL only
+            # reports a gesture above a speed threshold, and a normal drag on
+            # the device never qualified. Open once the finger is 40 px below
+            # where it went down.
+            on_press:
+              - lambda: |-
+                  lv_point_t p; lv_indev_get_point(lv_indev_active(), &p);
+                  id(pull_start_y) = p.y; id(pull_opened) = false;
+            on_pressing:
+              - if:
+                  condition:
+                    lambda: |-
+                      if (id(pull_opened)) return false;
+                      lv_point_t p; lv_indev_get_point(lv_indev_active(), &p);
+                      return p.y - id(pull_start_y) > 40;
+                  then:
+                    - lambda: |-
+                        id(pull_opened) = true;
+                    - script.execute: open_brightness
+        # Scrim: while the panel is open, a tap anywhere else closes it (and
+        # doesn't reach the buttons underneath).
+        - obj:
+            id: brightness_scrim
+            x: 0
+            y: 0
+            width: 1024
+            height: 600
+            styles: plain
+            hidden: true
+            on_click:
+              - script.execute: close_brightness
+        - obj:
+            id: brightness_panel
+            x: 0
+            y: 0
+            width: 1024
+            height: 168
+            radius: 0
+            pad_all: 0
+            bg_color: ${c_panel}
+            bg_opa: COVER
+            border_width: 1
+            border_side: BOTTOM
+            border_color: ${c_line}
+            scrollable: false
+            hidden: true
+            on_press:
+              - lambda: |-
+                  lv_point_t p; lv_indev_get_point(lv_indev_active(), &p);
+                  id(pull_start_y) = p.y; id(pull_opened) = false;
+              - script.execute: brightness_timeout
+            on_pressing:
+              - if:
+                  condition:
+                    lambda: |-
+                      if (id(pull_opened)) return false;
+                      lv_point_t p; lv_indev_get_point(lv_indev_active(), &p);
+                      return id(pull_start_y) - p.y > 40;
+                  then:
+                    - lambda: |-
+                        id(pull_opened) = true;
+                    - script.execute: close_brightness
+            widgets:
+              - label:
+                  x: 96
+                  y: 26
+                  text: "BRIGHTNESS"
+                  text_font: font_14
+                  text_color: ${c_muted}
+                  text_letter_space: 2
+              # Tap the sun to turn the screen off; a tap anywhere wakes it.
+              - obj:
+                  id: btn_screen_off
+                  x: 24
+                  y: 57
+                  width: 70
+                  height: 96
+                  styles: plain
+                  scrollable: false
+                  on_click:
+                    - if:
+                        condition:
+                          lambda: return tap_ok("screen_off");
+                        then:
+                          - script.execute: close_brightness
+                          - script.execute: {id: screen_sleep, reason: "sun icon"}
+                  widgets:
+                    - image:
+                        x: 16
+                        y: 16
+                        src: ic_brightness
+                    - label:
+                        align: BOTTOM_MID
+                        y: -4
+                        text: "OFF"
+                        text_font: font_12
+                        text_color: ${c_muted}
+                        text_letter_space: 2
+              - obj:
+                  id: bseg_0
+                  x: 96
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 5}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_0
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_1
+                  x: 141
+                  y: 64
+                  width: 38
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 10}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_1
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_2
+                  x: 185
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 15}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_2
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_3
+                  x: 230
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 20}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_3
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_4
+                  x: 275
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 25}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_4
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_5
+                  x: 320
+                  y: 64
+                  width: 38
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 30}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_5
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_6
+                  x: 364
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 35}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_6
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_7
+                  x: 409
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 40}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_7
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_8
+                  x: 454
+                  y: 64
+                  width: 38
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 45}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_8
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_9
+                  x: 498
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 50}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_9
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_10
+                  x: 543
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 55}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_10
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_11
+                  x: 588
+                  y: 64
+                  width: 38
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 60}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_11
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_12
+                  x: 632
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 65}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_12
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_13
+                  x: 677
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 70}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_13
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_14
+                  x: 722
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 75}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_14
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_15
+                  x: 766
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 80}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_15
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_16
+                  x: 811
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 85}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_16
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_17
+                  x: 856
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 90}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_17
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_18
+                  x: 901
+                  y: 64
+                  width: 38
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 95}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_18
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  id: bseg_19
+                  x: 945
+                  y: 64
+                  width: 39
+                  height: 56
+                  styles: vol_seg
+                  scrollable: false
+                  scrollbar_mode: "OFF"
+                  on_press:
+                    - script.execute: {id: set_brightness_pct, pct: 100}
+                  widgets:
+                    - label:
+                        y: -4
+                        id: bseg_digit_19
+                        align: CENTER
+                        text: ""
+                        text_font: font_vol
+                        text_color: ${c_fg}
+              - obj:
+                  x: 488
+                  y: 150
+                  width: 48
+                  height: 4
+                  radius: 0
+                  border_width: 0
+                  bg_color: ${c_line}
+                  bg_opa: COVER
+                  clickable: false
+        # Sleep shield: last on the top layer, so it covers everything. Shown
+        # only while the screen sleeps; the wake tap lands here, not on a button.
+        - obj:
+            id: sleep_shield
+            x: 0
+            y: 0
+            width: 1024
+            height: 600
+            radius: 0
+            border_width: 0
+            pad_all: 0
+            bg_color: 0x000000
+            bg_opa: COVER
+            scrollable: false
+            hidden: true
+            on_click:
+              - script.execute: {id: screen_wake, reason: "tap"}
+
+
+# ---------------------------------------------------------------- logic
+
+# Clock events for the night window (merged into the data package's ha_time).
+time:
+  - id: !extend ha_time
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: ${night_start}
+        then:
+          - logger.log: "night starts"
+          - if:
+              condition:
+                lambda: return !player_active();
+              then:
+                - script.execute: night_countdown
+      - seconds: 0
+        minutes: 0
+        hours: ${night_end}
+        then:
+          - logger.log: "night ends"
+          - script.stop: night_countdown
+          - if:
+              condition:
+                lambda: return !id(screen_awake);
+              then:
+                - script.execute: {id: screen_wake, reason: "morning"}
+    # After a boot: once the clock is known, a night reboot goes back to sleep.
+    on_time_sync:
+      - if:
+          condition:
+            lambda: |-
+              return in_night(id(ha_time).now(), ${night_start}, ${night_end})
+                  && !player_active() && id(screen_awake) && !id(night_countdown).is_running();
+          then:
+            - logger.log: "clock synced at night"
+            - script.execute: night_countdown
+
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              // paused (incl. sendspin's "idle" with a track) keeps the bar, frozen;
+              // skipped while the screen sleeps (nothing to see)
+              return id(screen_awake) && has_track() && !isnan(id(ma_duration).state) && id(ma_duration).state > 0;
+          then:
+            - lambda: |-
+                float dur = id(ma_duration).state;
+                float pos = isnan(id(ma_position).state) ? 0 : id(ma_position).state;
+                if (id(ma_state).state == "playing") {
+                  auto now = id(ha_time).now();
+                  if (now.is_valid() && id(pos_epoch) > 0)
+                    pos += (float) ((double) now.timestamp - id(pos_epoch));
+                  else
+                    pos += (millis() - id(pos_millis)) / 1000.0f;
+                }
+                id(elapsed_s) = pos < 0 ? 0 : (pos > dur ? dur : pos);
+            - lvgl.bar.update:
+                id: bar_progress
+                value: !lambda return (int) (id(elapsed_s) * 1000.0f / id(ma_duration).state);
+            - lvgl.label.update:
+                id: lbl_elapsed
+                text: !lambda return fmt_time(id(elapsed_s));
+            - lvgl.label.update:
+                id: lbl_duration
+                text: !lambda return fmt_time(id(ma_duration).state);
+
+script:
+  # Ask for album art (called by the data package when entity_picture changes).
+  - id: set_art
+    parameters:
+      url: string
+    then:
+      - lambda: id(art_want) = url;
+      - script.execute: art_next
+
+  # Start the next download if idle and the newest URL isn't loaded yet.
+  - id: art_next
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (id(art_busy) && millis() - id(art_started) > 30000) {
+                ESP_LOGW("art", "download stuck for 30 s, giving up on it");
+                id(art_busy) = false;
+              }
+              return !id(art_busy) && !id(art_want).empty() && id(art_want) != id(art_done);
+          then:
+            - lambda: |-
+                id(art_busy) = true;
+                id(art_started) = millis();
+                id(art_fetching) = id(art_want);
+                ESP_LOGD("art", "downloading %s", id(art_fetching).c_str());
+            - online_image.set_url: {id: album_art, url: !lambda return id(art_fetching);, update: false}
+            - component.update: album_art
+
+  # Full redraw from the current data.
+  - id: refresh
+    mode: restart
+    then:
+      - lambda: |-
+          if (id(ma_title).state != id(last_title)) {   // new track: clear rating
+            id(last_title) = id(ma_title).state;
+            id(rating) = 0;
+          }
+          // Music started/stopped: cancel or start the night countdown.
+          // (Starting music never wakes a sleeping screen.)
+          bool playing = player_active();
+          if (playing != id(was_playing)) {
+            id(was_playing) = playing;
+            if (playing) {
+              id(night_countdown).stop();
+            } else if (id(screen_awake) && in_night(id(ha_time).now(), ${night_start}, ${night_end})) {
+              ESP_LOGI("screen", "music stopped at night");
+              id(night_countdown).execute();
+            }
+          }
+      - script.execute: draw_rating
+      - lvgl.label.update: {id: lbl_title,  text: !lambda return id(ma_title).state;}
+      - lvgl.label.update: {id: lbl_artist, text: !lambda return id(ma_artist).state;}
+      - lvgl.label.update: {id: lbl_album,  text: !lambda return id(ma_album).state;}
+      - lvgl.label.update: {id: lbl_head_artist, text: !lambda return id(ma_artist).state;}
+      - lvgl.label.update: {id: lbl_head_title,  text: !lambda return id(ma_title).state;}
+      - lvgl.label.update: {id: lbl_kronk_label,    text: !lambda return id(kronk_label).state;}
+      - lvgl.label.update: {id: lbl_kronk_headline, text: !lambda return id(kronk_headline).state;}
+      - lvgl.label.update: {id: lbl_kronk_body,     text: !lambda return id(kronk_body).state;}
+      - lvgl.image.update:
+          id: img_play
+          src: !lambda 'return id(ma_state).state == "playing" ? id(ic_pause) : id(ic_play);'
+      - if:
+          condition:
+            lambda: return id(art_ready);
+          then:
+            - lvgl.widget.show: [img_cover, img_cover_small]
+            - lvgl.widget.hide: lbl_cover_placeholder
+          else:
+            - lvgl.widget.hide: [img_cover, img_cover_small]
+            - lvgl.widget.show: lbl_cover_placeholder
+      - if:
+          condition:
+            lambda: |-
+              // paused (incl. sendspin's "idle" with a track) keeps the bar, frozen
+              return has_track() && !isnan(id(ma_duration).state) && id(ma_duration).state > 0;
+          then: [lvgl.widget.show: timeline]
+          else: [lvgl.widget.hide: timeline]
+      - script.execute: draw_volume
+
+  - id: draw_rating
+    then:
+      - lvgl.image.update:
+          id: img_up
+          src: !lambda 'return id(rating) == 1 ? id(ic_up_on) : id(ic_up);'
+      - lvgl.image.update:
+          id: img_down
+          src: !lambda 'return id(rating) == -1 ? id(ic_down_on) : id(ic_down);'
+
+  # Volume bar: accent green; muted -> grey segments and a crossed speaker.
+  - id: draw_volume
+    then:
+      - lambda: |-
+          static lv_obj_t *const segs[] = {id(seg_0), id(seg_1), id(seg_2), id(seg_3), id(seg_4), id(seg_5), id(seg_6), id(seg_7), id(seg_8), id(seg_9), id(seg_10), id(seg_11), id(seg_12), id(seg_13), id(seg_14), id(seg_15), id(seg_16), id(seg_17), id(seg_18), id(seg_19)};
+          static lv_obj_t *const digs[] = {id(seg_digit_0), id(seg_digit_1), id(seg_digit_2), id(seg_digit_3), id(seg_digit_4), id(seg_digit_5), id(seg_digit_6), id(seg_digit_7), id(seg_digit_8), id(seg_digit_9), id(seg_digit_10), id(seg_digit_11), id(seg_digit_12), id(seg_digit_13), id(seg_digit_14), id(seg_digit_15), id(seg_digit_16), id(seg_digit_17), id(seg_digit_18), id(seg_digit_19)};
+          bool muted = is_muted();
+          draw_segments(segs, digs, id(ma_volume).state, muted ? ${c_line} : ${accent},
+                        ${c_line}, ${c_bg});
+          lv_image_set_src(id(img_bar_icon), muted ? id(ic_volume_mute) : id(ic_volume));
+
+  # Brightness bar in the pull-down panel (light grey).
+  - id: draw_brightness
+    then:
+      - lambda: |-
+          static lv_obj_t *const segs[] = {id(bseg_0), id(bseg_1), id(bseg_2), id(bseg_3), id(bseg_4), id(bseg_5), id(bseg_6), id(bseg_7), id(bseg_8), id(bseg_9), id(bseg_10), id(bseg_11), id(bseg_12), id(bseg_13), id(bseg_14), id(bseg_15), id(bseg_16), id(bseg_17), id(bseg_18), id(bseg_19)};
+          static lv_obj_t *const digs[] = {id(bseg_digit_0), id(bseg_digit_1), id(bseg_digit_2), id(bseg_digit_3), id(bseg_digit_4), id(bseg_digit_5), id(bseg_digit_6), id(bseg_digit_7), id(bseg_digit_8), id(bseg_digit_9), id(bseg_digit_10), id(bseg_digit_11), id(bseg_digit_12), id(bseg_digit_13), id(bseg_digit_14), id(bseg_digit_15), id(bseg_digit_16), id(bseg_digit_17), id(bseg_digit_18), id(bseg_digit_19)};
+          draw_segments(segs, digs, id(brightness_level), ${c_fg}, ${c_line}, ${c_bg});
+
+  - id: open_brightness
+    then:
+      - script.execute: draw_brightness
+      - lvgl.widget.show: brightness_scrim
+      - lambda: slide_y(id(brightness_panel), -168, 0, false);
+      - script.execute: brightness_timeout
+
+  - id: close_brightness
+    then:
+      - script.stop: brightness_timeout
+      - lvgl.widget.hide: brightness_scrim
+      - lambda: |-
+          if (!lv_obj_has_flag(id(brightness_panel), LV_OBJ_FLAG_HIDDEN))
+            slide_y(id(brightness_panel), lv_obj_get_y(id(brightness_panel)), -168, true);
+
+  # The panel closes itself 6 s after the last touch on it.
+  - id: brightness_timeout
+    mode: restart
+    then:
+      - delay: 6s
+      - script.execute: close_brightness
+
+  - id: set_brightness_pct    # a tap on brightness segment n (pct = n*5)
+    parameters:
+      pct: int
+    then:
+      - lambda: id(brightness_level) = pct / 100.0f;
+      - script.execute: draw_brightness
+      - script.execute: {id: act_brightness, level: !lambda return pct / 100.0f;}
+      - script.execute: brightness_timeout
+
+  # ---- Screen sleep. The only two places the screen goes dark / comes back.
+  - id: screen_sleep
+    parameters:
+      reason: string
+    then:
+      - if:
+          condition:
+            lambda: return id(screen_awake);
+          then:
+            - lambda: |-
+                ESP_LOGI("screen", "sleep (%s)", reason.c_str());
+                id(screen_awake) = false;    // set first: the backlight's on_state checks it
+            - script.stop: night_countdown
+            - script.execute: close_brightness
+            - lvgl.widget.show: sleep_shield
+            - script.execute: act_screen_off
+
+  - id: screen_wake
+    parameters:
+      reason: string
+    then:
+      - if:
+          condition:
+            lambda: return !id(screen_awake);
+          then:
+            - lambda: |-
+                ESP_LOGI("screen", "wake (%s)", reason.c_str());
+                id(screen_awake) = true;
+            - lvgl.widget.hide: sleep_shield
+            - script.execute: {id: act_brightness, level: !lambda return id(brightness_level);}
+            # Woken at night: back to sleep after the grace period, unless music
+            # is playing (then the countdown starts when it stops).
+            - if:
+                condition:
+                  lambda: return in_night(id(ha_time).now(), ${night_start}, ${night_end}) && !player_active();
+                then:
+                  - script.execute: night_countdown
+
+  # One-shot countdown; every start resets it (mode: restart). Final check on
+  # expiry in case something changed without an event.
+  - id: night_countdown
+    mode: restart
+    then:
+      - logger.log: {format: "night countdown started (%s)", args: ['"${sleep_grace}"']}
+      - delay: ${sleep_grace}
+      - if:
+          condition:
+            lambda: |-
+              return id(screen_awake) && !player_active()
+                  && in_night(id(ha_time).now(), ${night_start}, ${night_end});
+          then:
+            - script.execute: {id: screen_sleep, reason: "night, quiet"}
+
+  # Any touch release (from the touchscreen): at night, push the countdown back.
+  - id: on_touch
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(screen_awake) && id(night_countdown).is_running();
+          then:
+            - script.execute: night_countdown
+
+  - id: set_volume_pct     # a tap on volume segment n (pct = n*5)
+    parameters:
+      pct: int
+    then:
+      - script.execute:
+          id: act_volume
+          level: !lambda return pct / 100.0f;
+
+esphome:
+  includes:
+    - kronk-7in-helpers.h

@@ -1,0 +1,78 @@
+# Headless render of the Kronk 7" UI: no window; writes screenshots and exits.
+#   ESPHOME_SNAPSHOT_DIR=<dir> <build>/program
+# Used for iterating on the design without hardware or a display.
+
+esphome:
+  name: kronk-7in-shots
+  on_boot:
+    priority: -100
+    then:
+      - delay: 2s
+      - snapshot.take: {filename: 1-player.bmp}
+      - lvgl.tileview.select: {id: tiles, tile_id: tile_kronk, animated: false}
+      - delay: 1s
+      - snapshot.take: {filename: 2-kronk.bmp}
+      - lvgl.tileview.select: {id: tiles, tile_id: tile_player, animated: false}
+      - script.execute: act_play_pause
+      - script.execute: {id: act_volume, level: 1.0}
+      - lambda: id(rating) = 1;
+      - script.execute: draw_rating
+      - delay: 1s
+      - snapshot.take: {filename: 3-paused-vol100-liked.bmp}
+      - lambda: id(brightness_level) = 0.6;
+      - script.execute: open_brightness
+      - delay: 600ms
+      - snapshot.take: {filename: 3b-brightness-panel.bmp}
+      - script.execute: close_brightness
+      - script.execute: {id: act_mute, muted: true}
+      - delay: 600ms
+      - snapshot.take: {filename: 3c-muted.bmp}
+      - script.execute: {id: act_mute, muted: false}
+      - script.execute: act_next
+      - delay: 1s
+      - snapshot.take: {filename: 4-long-title.bmp}
+      - script.execute: {id: screen_sleep, reason: "shots"}
+      - delay: 600ms
+      - snapshot.take: {filename: 5-asleep.bmp}
+      - script.execute: {id: screen_wake, reason: "shots"}
+      - delay: 600ms
+      - snapshot.take: {filename: 6-woken.bmp}
+      - lambda: exit(0);
+
+host:
+
+# clock for the progress bar (the device gets it from HA)
+time:
+  - platform: host
+    id: ha_time
+
+logger:
+
+packages:
+  ui: !include kronk-7in-ui.yaml
+  data: !include kronk-7in-data-demo.yaml
+
+http_request:
+
+display:
+  - platform: sdl
+    id: screen
+    headless: true
+    dimensions:
+      width: 1024
+      height: 600
+    auto_clear_enabled: false
+    update_interval: never
+
+# No touchscreen: headless SDL has no window to take input from.
+
+# The simulator has no backlight; the brightness bar just records the value.
+script:
+  - id: act_brightness
+    parameters:
+      level: float
+    then:
+      - logger.log: {format: "brightness %.0f%%", args: [level * 100]}
+  - id: act_screen_off
+    then:
+      - logger.log: "backlight off (simulated)"
