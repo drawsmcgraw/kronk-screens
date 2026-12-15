@@ -13,6 +13,9 @@
 # speaker to mute. Swipe down from the top centre for the brightness panel
 # (same bar style); swipe it up, tap outside it, or wait 6 s to close it.
 #
+# Long track text (artist/title/album/station, Kronk header) scrolls as a
+# marquee while playing and awake; otherwise it's cut with "..." (marquee_update).
+#
 # Screen sleep (event-driven, no polling):
 #   - Tap the sun icon in the brightness panel -> sleep, any time of day.
 #   - Night (night_start..night_end): sleep once nothing has played and nobody
@@ -65,6 +68,9 @@ substitutions:
   # Music-source icon (top right of Now Playing): "mono" = grey like the other
   # icons, "color" = brand colours. Picks icons/src_<source>_<style>.svg.
   source_icons: mono
+  # Marquee speed in pixels per second (LVGL's default is 40). The gap between
+  # wraparounds is LV_LABEL_WAIT_CHAR_COUNT (spaces) under esphome: below.
+  marquee_speed: "30"
 
 globals:
   - id: art_ready
@@ -114,6 +120,9 @@ globals:
     type: bool
     initial_value: "true"
   - id: was_playing        # last seen player_active(), to spot start/stop
+    type: bool
+    initial_value: "false"
+  - id: marquee_on         # track text labels currently scroll (vs. "...")
     type: bool
     initial_value: "false"
 
@@ -555,6 +564,8 @@ lvgl:
                             text: ""
                             text_font: font_20
                             text_color: ${c_muted}
+                            max_width: 420
+                            long_mode: dot
                         - label:
                             id: lbl_head_title
                             text: ""
@@ -1643,6 +1654,7 @@ script:
             }
           }
       - script.execute: draw_rating
+      - script.execute: marquee_update
       # Music source from the track's MA URI scheme: "ytmusic--x1y2://track/..."
       # -> "ytmusic". "library://" (played from MA's library view) doesn't say
       # which service streams it, so it gets no icon, like anything unknown.
@@ -1752,6 +1764,25 @@ script:
       - script.execute: {id: act_brightness, level: !lambda return pct / 100.0f;}
       - script.execute: brightness_timeout
 
+  # Marquee: track text that doesn't fit slides left and wraps around
+  # (LVGL's SCROLL_CIRCULAR; text that fits stays still). Only while music
+  # plays and the screen is awake; otherwise "..." so nothing animates.
+  # Run on play-state changes (refresh) and on sleep/wake: no polling.
+  - id: marquee_update
+    then:
+      - lambda: |-
+          bool on = id(screen_awake) && player_active();
+          if (on == id(marquee_on)) return;
+          id(marquee_on) = on;
+          ESP_LOGD("marquee", "%s", on ? "scrolling" : "static");
+          static lv_obj_t *const labels[] = {id(lbl_artist), id(lbl_title), id(lbl_album), id(lbl_station),
+                                             id(lbl_head_artist), id(lbl_head_title)};
+          for (auto *l : labels) {
+            // speed in px/s (a speed, not a fixed time, so long titles don't rush)
+            lv_obj_set_style_anim_duration(l, lv_anim_speed(${marquee_speed}), 0);
+            lv_label_set_long_mode(l, on ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR : LV_LABEL_LONG_MODE_DOTS);
+          }
+
   # ---- Screen sleep. The only two places the screen goes dark / comes back.
   - id: screen_sleep
     parameters:
@@ -1768,6 +1799,7 @@ script:
             - script.execute: close_brightness
             - lvgl.widget.show: sleep_shield
             - script.execute: act_screen_off
+            - script.execute: marquee_update
 
   - id: screen_wake
     parameters:
@@ -1781,6 +1813,7 @@ script:
                 ESP_LOGI("screen", "wake (%s)", reason.c_str());
                 id(screen_awake) = true;
             - lvgl.widget.hide: sleep_shield
+            - script.execute: marquee_update
             - script.execute: {id: act_brightness, level: !lambda return id(brightness_level);}
             # Woken at night: back to sleep after the grace period, unless music
             # is playing (then the countdown starts when it stops).
@@ -1826,3 +1859,5 @@ script:
 esphome:
   includes:
     - kronk-7in-helpers.h
+  build_flags:
+    - -DLV_LABEL_WAIT_CHAR_COUNT=6   # marquee gap, in spaces (LVGL default 3)
